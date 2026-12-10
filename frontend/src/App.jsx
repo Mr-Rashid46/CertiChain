@@ -2,6 +2,46 @@ import { useMemo, useState } from "react";
 import { ethers } from "ethers";
 import { certificateIdFromText, getContract, getReadProvider, hashFile } from "./contract";
 
+async function getWalletProvider() {
+  // First try the traditional wallet detection method.
+  if (window.ethereum?.isMetaMask) {
+    return window.ethereum;
+  }
+
+  // Fall back to EIP-6963 wallet discovery.
+  return new Promise((resolve) => {
+    const handleProvider = (event) => {
+      if (event.detail?.info?.rdns === "io.metamask") {
+        cleanup();
+        resolve(event.detail.provider);
+      }
+    };
+
+    const cleanup = () => {
+      window.removeEventListener(
+        "eip6963:announceProvider",
+        handleProvider
+      );
+      clearTimeout(timeout);
+    };
+
+    window.addEventListener(
+      "eip6963:announceProvider",
+      handleProvider
+    );
+
+    const timeout = setTimeout(() => {
+      cleanup();
+      resolve(null);
+    }, 1500);
+
+    window.dispatchEvent(
+      new Event("eip6963:requestProvider")
+    );
+  });
+}
+
+
 const targetChain = Number(import.meta.env.VITE_CHAIN_ID || 31337);
 const short = (value) => value ? value.slice(0, 6) + "…" + value.slice(-4) : "";
 const date = (seconds) => seconds ? new Date(Number(seconds) * 1000).toLocaleString() : "—";
@@ -29,32 +69,50 @@ export default function App() {
   const contractAddress = import.meta.env.VITE_CONTRACT_ADDRESS;
   const canConfigure = useMemo(() => Boolean(contractAddress && ethers.isAddress(contractAddress)), [contractAddress]);
 
-  async function connectWallet() {
-    try {
-      if (!window.ethereum) throw new Error("MetaMask was not detected. Install the browser wallet first.");
-      // Reload after account/network changes so stale authorization is never reused.
-      if (window.ethereum.on && !walletListenersAttached) {
-        window.ethereum.on("chainChanged", () => window.location.reload());
-        window.ethereum.on("accountsChanged", () => window.location.reload());
-        walletListenersAttached = true;
-      }
-      const p = new ethers.BrowserProvider(window.ethereum);
-      await p.send("eth_requestAccounts", []);
-      const signer = await p.getSigner();
-      const address = await signer.getAddress();
-      const network = await p.getNetwork();
-      setProvider(p);
-      setAccount(address);
-      if (Number(network.chainId) !== targetChain) {
-        setIssuer(false);
-        setNotice(`Wallet connected on chain ${network.chainId}. Switch to configured chain ID ${targetChain}.`);
-        return;
-      }
-      const c = getContract(signer);
-      setIssuer(await c.isIssuer(address));
-      setNotice("Wallet connected successfully.");
-    } catch (error) { setNotice(error.shortMessage || error.message); }
+ 
+async function connectWallet() {
+  try {
+    const ethereum = await getWalletProvider();
+
+    if (!ethereum) {
+      throw new Error(
+        "MetaMask was not detected. Please unlock or enable MetaMask."
+      );
+    }
+
+    if (ethereum.on && !walletListenersAttached) {
+      ethereum.on("chainChanged", () => window.location.reload());
+      ethereum.on("accountsChanged", () => window.location.reload());
+      walletListenersAttached = true;
+    }
+
+    const p = new ethers.BrowserProvider(ethereum);
+
+    await p.send("eth_requestAccounts", []);
+
+    const signer = await p.getSigner();
+    const address = await signer.getAddress();
+    const network = await p.getNetwork();
+
+    setProvider(p);
+    setAccount(address);
+
+    if (Number(network.chainId) !== targetChain) {
+      setIssuer(false);
+      setNotice(
+        `Wallet connected on chain ${network.chainId}. Switch to configured chain ID ${targetChain}.`
+      );
+      return;
+    }
+
+    const c = getContract(signer);
+    setIssuer(await c.isIssuer(address));
+    setNotice("Wallet connected successfully.");
+
+  } catch (error) {
+    setNotice(error.shortMessage || error.message);
   }
+}
 
   async function refreshRole() {
     if (!provider || !account) return;
